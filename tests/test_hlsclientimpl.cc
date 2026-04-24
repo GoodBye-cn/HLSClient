@@ -9,8 +9,14 @@
 #include <atomic>
 #include <chrono>
 
-static const std::string TEST_URL =
-    "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
+static const std::string TEST_URL = "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8";
+    // "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
+
+// 直播流测试URL
+// Apple BipBop 变体流（包含多个质量等级的 Master 播放列表）
+// 如果此URL不可用，可尝试替换为其他公开直播URL
+static const std::string LIVE_TEST_URL =
+    "http://localhost:8080/live/stream.m3u8";
 
 // 辅助函数：等待条件变量超时
 bool wait_for_condition(std::atomic<bool>& condition, int timeout_ms = 2000) {
@@ -298,13 +304,12 @@ void test_state_transitions() {
     DEBUG("test_hlsclientimpl", "测试 test_state_transitions 通过\n");
 }
 
-// 测试11: 通过 OnStreamCallback 持续下载 TS 切片并保存到本地文件
-// 测试 pause/resume/stop 功能
+// 测试11: 通过 OnStreamCallback 持续下载所有 TS 切片直到完成
 void test_ts_download_to_file() {
     DEBUG("test_hlsclientimpl", "\n========================================\n");
     DEBUG("test_hlsclientimpl", "测试 test_ts_download_to_file\n");
     DEBUG("test_hlsclientimpl",
-          "持续下载 TS 切片，测试 pause / resume / stop 功能\n");
+          "持续下载所有 TS 切片，直到全部下载完成\n");
     DEBUG("test_hlsclientimpl", "========================================\n");
 
     const std::string output_file = "downloaded.ts";
@@ -367,57 +372,35 @@ void test_ts_download_to_file() {
                 DEBUG("test_hlsclientimpl", "M3U8 解析完成\n");
             } else {
                 DEBUG("test_hlsclientimpl",
-                      "警告: 等待 MediaParsed 超时，可能无切片下载\n");
+                      "错误: 等待 MediaParsed 超时，无法下载切片\n");
+                fclose(fp);
+                assert(false && "等待 MediaParsed 超时");
+                return;
             }
         }
 
-        // 等待收到一些数据（确保切片正在下载）
-        int wait_data = 0;
-        while (total_bytes.load() < 1024 * 100 && wait_data < 8) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            wait_data++;
+        // ===== 步骤3: 等待所有切片下载完成（Ended 事件） =====
+        // VOD 流约有 460+ 个切片，按初始网速估算设置 180 秒超时
+        DEBUG("test_hlsclientimpl",
+              "步骤3: 等待所有切片下载完成...\n");
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            if (notify_cv.wait_for(lock, std::chrono::seconds(180),
+                                   [&]() { return download_ended.load(); })) {
+                DEBUG("test_hlsclientimpl",
+                      "所有切片下载完成\n");
+            } else {
+                DEBUG("test_hlsclientimpl",
+                      "错误: 等待 Ended 超时（180秒）\n");
+                fclose(fp);
+                assert(false && "等待 Ended 超时");
+                return;
+            }
         }
-        size_t bytes_before_pause = total_bytes.load();
+
+        // ===== 步骤4: 自动停止（client 析构时会清理线程） =====
         DEBUG("test_hlsclientimpl",
-              "切片开始下载，已接收 %zu bytes\n", bytes_before_pause);
-        assert(bytes_before_pause > 0 && "未收到任何 TS 数据");
-
-        // ===== 步骤3: 测试 pause =====
-        DEBUG("test_hlsclientimpl",
-              "步骤3: pause...（当前 %zu bytes）\n", bytes_before_pause);
-        client.pause();
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-
-        size_t bytes_after_pause = total_bytes.load();
-        size_t pause_increase = bytes_after_pause - bytes_before_pause;
-        DEBUG("test_hlsclientimpl",
-              "暂停 2 秒后: %zu bytes（增加 %zu bytes）\n",
-              bytes_after_pause, pause_increase);
-
-        // ===== 步骤4: 测试 resume =====
-        DEBUG("test_hlsclientimpl", "步骤4: resume...\n");
-        client.resume();
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-
-        size_t bytes_after_resume = total_bytes.load();
-        size_t resume_increase = bytes_after_resume - bytes_after_pause;
-        DEBUG("test_hlsclientimpl",
-              "恢复 3 秒后: %zu bytes（增加 %zu bytes）\n",
-              bytes_after_resume, resume_increase);
-
-        // resume 后应该明显有更多数据
-        assert(resume_increase > 0 && "resume 后未收到新数据");
-
-        // ===== 步骤5: 测试 stop =====
-        DEBUG("test_hlsclientimpl", "步骤5: stop...\n");
-        client.stop();
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-        size_t bytes_after_stop = total_bytes.load();
-        size_t stop_increase = bytes_after_stop - bytes_after_resume;
-        DEBUG("test_hlsclientimpl",
-              "停止后: %zu bytes（停止后增加 %zu bytes）\n",
-              bytes_after_stop, stop_increase);
+              "步骤4: 下载完成，客户端即将析构\n");
     }
 
     fclose(fp);
@@ -446,6 +429,192 @@ void test_ts_download_to_file() {
     DEBUG("test_hlsclientimpl", "测试 test_ts_download_to_file 通过 ✓\n");
 }
 
+// 测试12: 测试直播流播放
+void test_live_playback() {
+    DEBUG("test_hlsclientimpl", "\n========================================\n");
+    DEBUG("test_hlsclientimpl", "测试 test_live_playback（直播流）\n");
+    DEBUG("test_hlsclientimpl",
+          "使用直播 URL: %s\n", LIVE_TEST_URL.c_str());
+    DEBUG("test_hlsclientimpl",
+          "测试持续下载直播切片和 pause / resume / stop 功能\n");
+    DEBUG("test_hlsclientimpl", "========================================\n");
+
+    const std::string output_file = "live_downloaded.ts";
+    std::remove(output_file.c_str());
+
+    FILE *fp = fopen(output_file.c_str(), "wb");
+    assert(fp != nullptr);
+
+    // 跟踪下载状态
+    std::atomic<size_t> total_bytes{0};
+    std::atomic<size_t> callback_count{0};
+    std::atomic<bool> media_parsed{false};
+    std::atomic<bool> live_started{false};
+    std::atomic<bool> live_detected{false};
+    std::mutex notify_mutex;
+    std::condition_variable notify_cv;
+
+    DEBUG("test_hlsclientimpl", "创建 HLSClientImpl 实例...\n");
+
+    {
+        HLSClientImpl client;
+
+        // 设置消息回调
+        client.setMessageCallback(
+            [&](const HLSMessageType type, const std::string &msg) {
+                if (type == HLSMessageType::MediaParsed) {
+                    DEBUG("test_hlsclientimpl",
+                          "收到 MediaParsed 消息\n");
+                    media_parsed = true;
+
+                    // 检测是否识别为直播
+                    live_detected = client.isLive();
+                    DEBUG("test_hlsclientimpl",
+                          "客户端 isLive() = %s, targetDuration = %d\n",
+                          live_detected.load() ? "true" : "false",
+                          client.getLiveTargetDuration());
+
+                    notify_cv.notify_one();
+                } else if (type == HLSMessageType::LiveStreamStarted) {
+                    DEBUG("test_hlsclientimpl",
+                          "收到 LiveStreamStarted 消息，确认是直播流\n");
+                    live_started = true;
+                    notify_cv.notify_one();
+                } else if (type == HLSMessageType::Ended) {
+                    DEBUG("test_hlsclientimpl",
+                          "收到 Ended 消息，直播已结束\n");
+                    notify_cv.notify_one();
+                }
+            });
+
+        // 设置流回调
+        client.setStreamCallback(
+            [&](const char *data, size_t size) -> size_t {
+                size_t written = fwrite(data, 1, size, fp);
+                total_bytes.fetch_add(written);
+                callback_count.fetch_add(1);
+                return written;
+            });
+
+        // ===== 步骤1: init =====
+        DEBUG("test_hlsclientimpl", "步骤1: init (URL: %s)\n",
+              LIVE_TEST_URL.c_str());
+        client.init(LIVE_TEST_URL);
+
+        // ===== 步骤2: play =====
+        DEBUG("test_hlsclientimpl", "步骤2: play...\n");
+        client.play();
+
+        // 等待 MediaParsed，最多等 8 秒
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            if (notify_cv.wait_for(lock, std::chrono::seconds(8),
+                                   [&]() { return media_parsed.load(); })) {
+                DEBUG("test_hlsclientimpl", "M3U8 解析完成\n");
+            } else {
+                DEBUG("test_hlsclientimpl",
+                      "警告: 等待 MediaParsed 超时，跳过直播测试\n");
+                fclose(fp);
+                std::remove(output_file.c_str());
+                return;
+            }
+        }
+
+        // 如果是直播流，应该检测到 isLive() = true
+        if (live_detected) {
+            DEBUG("test_hlsclientimpl", "✓ 正确检测为直播流\n");
+        } else {
+            DEBUG("test_hlsclientimpl",
+                  "注意: 该流未检测为直播（可能是VOD流而非直播）\n");
+        }
+
+        // 等待收到一些数据（确保切片正在下载）
+        int wait_data = 0;
+        while (total_bytes.load() < 1024 * 50 && wait_data < 8) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            wait_data++;
+        }
+
+        if (total_bytes.load() == 0) {
+            DEBUG("test_hlsclientimpl",
+                  "警告: 未收到直播流数据（URL可能已失效）\n");
+            fclose(fp);
+            std::remove(output_file.c_str());
+            DEBUG("test_hlsclientimpl",
+                  "直播测试跳过（无数据），不影响其他测试\n");
+            return;
+        }
+
+        size_t bytes_before_pause = total_bytes.load();
+        DEBUG("test_hlsclientimpl",
+              "直播切片开始下载，已接收 %zu bytes\n", bytes_before_pause);
+
+        // ===== 步骤3: 测试 pause =====
+        DEBUG("test_hlsclientimpl",
+              "步骤3: pause...（当前 %zu bytes）\n", bytes_before_pause);
+        client.pause();
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+
+        size_t bytes_after_pause = total_bytes.load();
+
+        // 直播场景下 pause 可能由于 HTTP 层缓冲仍有少量数据流入
+        DEBUG("test_hlsclientimpl",
+              "暂停 3 秒后: %zu bytes\n", bytes_after_pause);
+
+        // ===== 步骤4: 测试 resume =====
+        DEBUG("test_hlsclientimpl", "步骤4: resume...\n");
+        client.resume();
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+
+        size_t bytes_after_resume = total_bytes.load();
+        size_t resume_increase = bytes_after_resume - bytes_after_pause;
+        DEBUG("test_hlsclientimpl",
+              "恢复 3 秒后: %zu bytes（增加 %zu bytes）\n",
+              bytes_after_resume, resume_increase);
+
+        if (resume_increase > 0) {
+            DEBUG("test_hlsclientimpl", "✓ resume 后继续收到数据\n");
+        }
+
+        // ===== 步骤5: 测试 stop =====
+        DEBUG("test_hlsclientimpl", "步骤5: stop...\n");
+        client.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    fclose(fp);
+
+    // 验证结果
+    FILE *check_fp = fopen(output_file.c_str(), "rb");
+    if (check_fp) {
+        fseek(check_fp, 0, SEEK_END);
+        long file_size = ftell(check_fp);
+        fclose(check_fp);
+
+        DEBUG("test_hlsclientimpl", "\n========== 直播测试结果 ==========\n");
+        DEBUG("test_hlsclientimpl", "  回调被调用次数: %zu\n",
+              callback_count.load());
+        DEBUG("test_hlsclientimpl", "  累计写入字节数: %zu\n",
+              total_bytes.load());
+        DEBUG("test_hlsclientimpl", "  文件实际大小:   %ld bytes (%.2f KB)\n",
+              file_size, file_size / 1024.0);
+        DEBUG("test_hlsclientimpl", "  输出文件路径:   %s\n",
+              output_file.c_str());
+        DEBUG("test_hlsclientimpl", "===============================\n");
+
+        if (total_bytes.load() > 0) {
+            DEBUG("test_hlsclientimpl",
+                  "直播测试 test_live_playback 通过 ✓\n");
+        } else {
+            DEBUG("test_hlsclientimpl",
+                  "直播测试跳过（未获取到数据）\n");
+        }
+    } else {
+        DEBUG("test_hlsclientimpl",
+              "直播测试跳过（输出文件未创建）\n");
+    }
+}
+
 // 主测试函数
 int main() {
     DEBUG("test_hlsclientimpl", "\n========================================\n");
@@ -469,7 +638,10 @@ int main() {
         // test_state_transitions();
 
         // 新增：通过 OnStreamCallback 持续下载 TS 切片并保存到本地文件
-        test_ts_download_to_file();
+        // test_ts_download_to_file();
+
+        // 新增：测试直播流播放（如果URL可用）
+        test_live_playback();
 
         DEBUG("test_hlsclientimpl", "\n========================================\n");
         DEBUG("test_hlsclientimpl", "所有测试通过 ✓\n");

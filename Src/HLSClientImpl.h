@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <list>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -254,7 +255,24 @@ private:
    */
   static std::string extractBaseUrl(const std::string &url);
 
+public:
+  /**
+   * @brief 是否是直播流
+   */
+  bool isLive() const { return m_isLive; }
+
+  /**
+   * @brief 获取直播目标时长
+   */
+  int getLiveTargetDuration() const { return m_liveTargetDuration; }
+
   size_t onDataCallback(char *data, size_t len);
+
+  /**
+   * @brief 重新加载直播流的 Media Playlist，发现新的切片
+   * @return true如果发现了新的切片
+   */
+  bool reloadLivePlaylist();
 
 private:
   HttpClient m_httpClient; ///< HTTP 客户端，用于下载 M3U8 和分片
@@ -281,6 +299,11 @@ private:
   size_t m_currentSegmentIndex;           ///< 当前分片索引
   std::vector<std::string> m_segmentUrls; ///< 分片URL列表
   double m_totalDuration;                 ///< 总时长（秒）
+
+  // Live streaming 相关成员
+  bool m_isLive;                   ///< 是否为直播流
+  int m_liveTargetDuration;        ///< 直播目标时长（秒）
+  std::set<std::string> m_downloadedSegmentUrls; ///< 已下载的切片URL集合（用于直播滑动窗口）
 
   const static char *TAG; ///< 日志标签
 };

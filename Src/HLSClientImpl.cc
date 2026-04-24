@@ -27,16 +27,27 @@ HLSClientImpl::HLSClientImpl() {
   m_seekTime = 0;
   m_currentSegmentIndex = 0;
   m_totalDuration = 0.0;
+  m_isLive = false;
+  m_liveTargetDuration = 0;
   m_streamCallback = nullptr;
   m_messageCallback = nullptr;
   m_thread = std::thread(&HLSClientImpl::run, this);
 }
 
 HLSClientImpl::~HLSClientImpl() {
-  stopWorker();
+
+  // 如果工作线程正在运行，则停止工作线程，如果不加判断可能导致双线程竞争，join阻塞
+  if (workerLooping()) {
+    stopWorker();
+  }
+
   if (isRunning()) {
     m_running = false;
-    m_eventQueue.clear();
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_eventQueue.clear();
+    }
+    DEBUG(TAG, "Destructor called\n");
     if (m_thread.joinable()) {
       m_thread.join();
     }
@@ -131,14 +142,12 @@ void HLSClientImpl::run() {
   // 主事件循环：不断检查事件队列并处理事件
   while (isRunning()) {
     std::unique_lock<std::mutex> lock(m_mutex);
-
     // 如果事件队列为空，则释放锁并短暂休眠，避免忙等待
     if (m_eventQueue.empty()) {
       lock.unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
-
     // 从队列中取出一个事件并处理
     Event event = m_eventQueue.front();
     m_eventQueue.pop_front();
@@ -171,23 +180,54 @@ void HLSClientImpl::stopWorker() {
   // 停止 HTTP 客户端并清空任务队列
   m_httpClient.stop();
   m_taskQueue.clear();
-
   // 等待工作线程结束
   if (m_workerThread.joinable()) {
+    DEBUG(TAG, "Stopping worker thread\n");
     m_workerThread.join();
   }
 }
 
 void HLSClientImpl::downloadSlice() {
   // 循环下载所有剩余的分片
-  while (true) {
+  while (workerLooping()) {
     // 获取下一个分片URL
     std::string segmentUrl = getNextSegmentUrl();
 
     if (segmentUrl.empty()) {
-      DEBUG(TAG, "No more segments to download\n");
+      // 所有当前已知的切片都已下载完成
+      // 如果是直播流且未结束，则重新加载播放列表获取新切片
+      if (m_isLive && !m_parseResult.mediaPlaylist.endList) {
+        DEBUG(TAG, "Live stream: all known segments downloaded, "
+                   "reloading playlist...\n");
 
-      // 发送播放完成事件
+        // 根据 TARGETDURATION 决定等待时间（最小1秒，最大30秒）
+        int sleepMs = std::max(
+            1000, std::min(30000, (m_liveTargetDuration > 0
+                                       ? m_liveTargetDuration * 1000 / 2
+                                       : 5000)));
+        // 分段睡眠，每 100ms 检查一次停止信号，避免 stop()
+        // 等待过久，因为sleep时，线程会阻塞stop()，导致stopWorker()一直等待
+        for (int waited = 0; waited < sleepMs; waited += 100) {
+          if (!workerLooping()) {
+            DEBUG(TAG, "Worker stopped during live playlist wait\n");
+            return;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(waited));
+        }
+
+        // 重新加载 Media Playlist
+        if (reloadLivePlaylist()) {
+          DEBUG(TAG, "New segments found in live playlist, continuing...\n");
+          continue; // 继续下载新切片
+        } else {
+          DEBUG(TAG, "No new segments yet, will retry...\n");
+          continue; // 继续循环重试
+        }
+      }
+
+      // VOD 流或直播已结束，发送播放完成事件
+      DEBUG(TAG, "%s: no more segments to download\n",
+            m_isLive ? "Live stream ended" : "VOD complete");
       Event event;
       event.type = EventType::PlayComplete;
       std::lock_guard<std::mutex> lock(m_mutex);
@@ -205,6 +245,13 @@ void HLSClientImpl::downloadSlice() {
     if (!m_httpClient.get(segmentUrl, callback, response)) {
       DEBUG(TAG, "Failed to download slice: %s\n", segmentUrl.c_str());
 
+      // 直播场景下，单个切片失败不一定是致命的（可能是旧切片已从服务器删除）
+      if (m_isLive) {
+        DEBUG(TAG,
+              "Live stream: segment download failed, will retry next cycle\n");
+        continue;
+      }
+
       // 发送网络错误事件
       Event event;
       event.type = EventType::NetworkError;
@@ -217,6 +264,12 @@ void HLSClientImpl::downloadSlice() {
     if (response.code != 200) {
       DEBUG(TAG, "Slice download failed with HTTP code: %d\n", response.code);
 
+      // 直播场景下，404 可能是旧切片已过期，跳过即可
+      if (m_isLive && response.code == 404) {
+        DEBUG(TAG, "Live stream: segment 404 (expired), skipping\n");
+        continue;
+      }
+
       // 发送网络错误事件
       Event event;
       event.type = EventType::NetworkError;
@@ -228,6 +281,9 @@ void HLSClientImpl::downloadSlice() {
     }
 
     DEBUG(TAG, "Slice downloaded successfully: %s\n", segmentUrl.c_str());
+
+    // 记录已下载的切片URL（用于直播滑动窗口跟踪）
+    m_downloadedSegmentUrls.insert(segmentUrl);
 
     // 下载完成后发送 SliceDownloaded 事件
     Event event;
@@ -245,6 +301,89 @@ void HLSClientImpl::downloadSlice() {
     // 短暂休眠，避免忙等待
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
+}
+
+bool HLSClientImpl::reloadLivePlaylist() {
+  DEBUG(TAG, "Reloading live playlist: %s\n", m_m3u8Url.c_str());
+
+  // 下载最新的 Media Playlist
+  HttpClient::Response response;
+  if (!m_httpClient.get(m_m3u8Url, response)) {
+    DEBUG(TAG, "Failed to reload live playlist\n");
+    return false;
+  }
+
+  if (response.code != 200) {
+    DEBUG(TAG, "Live playlist reload failed with HTTP code: %d\n",
+          response.code);
+    return false;
+  }
+
+  // 解析新的播放列表
+  std::string baseUrl = extractBaseUrl(m_m3u8Url);
+  M3U8Parser::ParseResult newResult = m_parser.parse(response.body, baseUrl);
+
+  if (newResult.type != M3U8Parser::Type::MEDIA) {
+    DEBUG(TAG, "Failed to parse reloaded live playlist\n");
+    return false;
+  }
+
+  // 检查直播是否结束（新增了 ENDLIST 标记）
+  bool streamEnded = newResult.mediaPlaylist.endList;
+  if (!m_parseResult.mediaPlaylist.endList && streamEnded) {
+    DEBUG(TAG, "Live stream has ended (ENDLIST found)\n");
+    m_parseResult.mediaPlaylist.endList = true;
+  }
+
+  // 更新解析结果
+  m_parseResult = newResult;
+  m_liveTargetDuration = newResult.mediaPlaylist.targetDuration;
+  m_isLive = !streamEnded;
+
+  // 重建切片URL列表
+  std::vector<std::string> newSegmentUrls;
+  std::vector<std::string> trulyNewUrls;
+
+  for (const auto &segment : newResult.mediaPlaylist.segments) {
+    std::string segmentUrl = segment.url;
+    if (segmentUrl.find("://") == std::string::npos) {
+      segmentUrl = M3U8Parser::CombineUrl(newResult.baseUrl, segmentUrl);
+    }
+    newSegmentUrls.push_back(segmentUrl);
+
+    // 检查是否是新切片（尚未下载过）
+    if (m_downloadedSegmentUrls.find(segmentUrl) ==
+        m_downloadedSegmentUrls.end()) {
+      trulyNewUrls.push_back(segmentUrl);
+    }
+  }
+
+  m_segmentUrls = newSegmentUrls;
+
+  // 设置当前切片索引：跳过已经下载过的切片
+  // 从后往前找第一个未下载的切片位置
+  int newCount = 0;
+  for (size_t i = 0; i < m_segmentUrls.size(); i++) {
+    if (m_downloadedSegmentUrls.find(m_segmentUrls[i]) ==
+        m_downloadedSegmentUrls.end()) {
+      m_currentSegmentIndex = i;
+      newCount = m_segmentUrls.size() - i;
+      break;
+    }
+  }
+
+  // 所有切片都已下载，将索引指向末尾（触发 reload 循环）
+  if (newCount == 0) {
+    m_currentSegmentIndex = m_segmentUrls.size();
+  }
+
+  DEBUG(TAG,
+        "Live playlist reloaded: %zu segments (%d new), "
+        "mediaSequence=%d, targetDuration=%d, endList=%d\n",
+        m_segmentUrls.size(), newCount, newResult.mediaPlaylist.mediaSequence,
+        m_liveTargetDuration, streamEnded);
+
+  return newCount > 0;
 }
 
 void HLSClientImpl::downloadM3U8() {
@@ -314,6 +453,11 @@ void HLSClientImpl::downloadM3U8() {
 
     if (m_messageCallback != nullptr) {
       m_messageCallback(HLSMessageType::MediaParsed, m_m3u8Url);
+    }
+
+    // 如果是直播流，通知上层
+    if (m_isLive && m_messageCallback != nullptr) {
+      m_messageCallback(HLSMessageType::LiveStreamStarted, m_m3u8Url);
     }
   }
 }
@@ -522,6 +666,15 @@ bool HLSClientImpl::parseM3U8(const std::string &url,
   } else if (m_parseResult.type == M3U8Parser::Type::MEDIA) {
     DEBUG(TAG, "Media playlist parsed, %zu segments found\n",
           m_parseResult.mediaPlaylist.segments.size());
+
+    // 检测是否为直播流（没有 ENDLIST 标记即为直播）
+    m_isLive = !m_parseResult.mediaPlaylist.endList;
+    m_liveTargetDuration = m_parseResult.mediaPlaylist.targetDuration;
+    m_downloadedSegmentUrls.clear();
+
+    DEBUG(TAG, "Stream type: %s (targetDuration=%d, endList=%d)\n",
+          m_isLive ? "LIVE" : "VOD", m_liveTargetDuration,
+          m_parseResult.mediaPlaylist.endList);
 
     // 提取分片URL并解析相对路径
     m_segmentUrls.clear();

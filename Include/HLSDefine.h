@@ -5,6 +5,7 @@ enum class HLSMessageType{
     Ended,
     MasterParsed,
     MediaParsed,
+    LiveStreamStarted,
     NetworkError,
     ParseError,
     UnknownError
