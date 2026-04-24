@@ -9,7 +9,6 @@
  */
 
 #include "HLSClientImpl.h"
-#include "HLSDefine.h"
 
 #include <Log/Log.h>
 

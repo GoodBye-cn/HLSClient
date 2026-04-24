@@ -5,7 +5,7 @@
 #include "Parser/M3U8Parser.h"
 #include "Task/TaskQueue.h"
 
-#include "HLSDefine.h"
+#include "HLSClient.h"
 
 #include <atomic>
 #include <cstddef>
