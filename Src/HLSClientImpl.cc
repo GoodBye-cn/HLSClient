@@ -28,6 +28,7 @@ HLSClientImpl::HLSClientImpl() {
   m_totalDuration = 0.0;
   m_isLive = false;
   m_liveTargetDuration = 0;
+  m_isSeeking = false;
   m_streamCallback = nullptr;
   m_messageCallback = nullptr;
   m_thread = std::thread(&HLSClientImpl::run, this);
@@ -244,6 +245,12 @@ void HLSClientImpl::downloadSlice() {
     if (!m_httpClient.get(segmentUrl, callback, response)) {
       DEBUG(TAG, "Failed to download slice: %s\n", segmentUrl.c_str());
 
+      // 如果 seek 正在进行中，下载被 seek 中断是预期行为，静默退出
+      if (m_isSeeking) {
+        DEBUG(TAG, "Download interrupted by seek, exiting gracefully\n");
+        return;
+      }
+
       // 直播场景下，单个切片失败不一定是致命的（可能是旧切片已从服务器删除）
       if (m_isLive) {
         DEBUG(TAG,
@@ -262,6 +269,12 @@ void HLSClientImpl::downloadSlice() {
 
     if (response.code != 200) {
       DEBUG(TAG, "Slice download failed with HTTP code: %d\n", response.code);
+
+      // 如果 seek 正在进行中，下载被 seek 中断是预期行为，静默退出
+      if (m_isSeeking) {
+        DEBUG(TAG, "Download interrupted by seek, exiting gracefully\n");
+        return;
+      }
 
       // 直播场景下，404 可能是旧切片已过期，跳过即可
       if (m_isLive && response.code == 404) {
@@ -532,6 +545,7 @@ void HLSClientImpl::handleEvent(const Event &event) {
       DEBUG(TAG, "Seek event received but not in Playing state\n");
       break;
     }
+    m_isSeeking = true;
     m_httpClient.stop();
     setState(State::Seeking);
     Task::SharedPtr seekTask =
@@ -584,6 +598,7 @@ void HLSClientImpl::handleEvent(const Event &event) {
   }
 
   case EventType::SeekComplete: {
+    m_isSeeking = false;
     // 校验状态：只有在 Seeking 状态下才能处理跳转完成事件
     if (m_state != State::Seeking) {
       DEBUG(TAG, "not seeking, SeekComplete Event ignore\n");

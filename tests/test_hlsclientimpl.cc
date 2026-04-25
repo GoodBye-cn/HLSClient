@@ -133,31 +133,191 @@ void test_pause() {
     DEBUG("test_hlsclientimpl", "测试 test_pause 通过\n");
 }
 
-// 测试5: 测试seek方法
+// 测试5: 测试seek方法 - seek后能继续正常下载
 void test_seek() {
-    DEBUG("test_hlsclientimpl", "测试 test_seek...\n");
+    DEBUG("test_hlsclientimpl", "\n========================================\n");
+    DEBUG("test_hlsclientimpl", "测试 test_seek\n");
+    DEBUG("test_hlsclientimpl",
+          "测试 seek 后能否继续正常下载切片\n");
+    DEBUG("test_hlsclientimpl", "========================================\n");
 
-    HLSClientImpl client;
+    const std::string output_file = "seek_downloaded.ts";
+    std::remove(output_file.c_str());
 
-    // 先初始化
-    client.init(TEST_URL);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    FILE *fp = fopen(output_file.c_str(), "wb");
+    assert(fp != nullptr);
 
-    // 重置状态
-    g_client_seeking = false;
+    // 跟踪下载状态
+    std::atomic<size_t> total_bytes{0};
+    std::atomic<size_t> bytes_before_seek{0};
+    std::atomic<size_t> bytes_after_seek{0};
+    std::atomic<bool> media_parsed{false};
+    std::atomic<bool> download_ended{false};
+    std::atomic<bool> seek_done{false};
+    std::mutex notify_mutex;
+    std::condition_variable notify_cv;
 
-    // 先play
-    client.play();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    DEBUG("test_hlsclientimpl", "创建 HLSClientImpl 实例...\n");
 
-    // 跳转到5000毫秒位置
-    client.seek(5000);
+    {
+        HLSClientImpl client;
 
-    // 给一些时间让事件被处理
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // 设置消息回调：监听 MediaParsed 和 Ended 事件
+        client.setMessageCallback(
+            [&](const HLSMessageType type, const std::string &msg) {
+                if (type == HLSMessageType::MediaParsed) {
+                    DEBUG("test_hlsclientimpl",
+                          "收到 MediaParsed 消息，开始下载切片\n");
+                    media_parsed = true;
+                    notify_cv.notify_one();
+                } else if (type == HLSMessageType::Ended) {
+                    DEBUG("test_hlsclientimpl",
+                          "收到 Ended 消息，所有切片下载完成\n");
+                    download_ended = true;
+                    notify_cv.notify_one();
+                }
+            });
 
-    // 不应该崩溃
-    DEBUG("test_hlsclientimpl", "测试 test_seek 通过\n");
+        // 设置流回调：将 TS 数据写入文件
+        client.setStreamCallback(
+            [&](const char *data, size_t size) -> size_t {
+                size_t written = fwrite(data, 1, size, fp);
+                total_bytes.fetch_add(written);
+                return written;
+            });
+
+        // ===== 步骤1: init =====
+        DEBUG("test_hlsclientimpl", "步骤1: init...\n");
+        client.init(TEST_URL);
+
+        // ===== 步骤2: play 开始下载 =====
+        DEBUG("test_hlsclientimpl", "步骤2: play...\n");
+        client.play();
+
+        // 等待 M3U8 解析完成（MediaParsed），最多等 10 秒
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            if (notify_cv.wait_for(lock, std::chrono::seconds(10),
+                                   [&]() { return media_parsed.load(); })) {
+                DEBUG("test_hlsclientimpl", "M3U8 解析完成\n");
+            } else {
+                DEBUG("test_hlsclientimpl",
+                      "错误: 等待 MediaParsed 超时\n");
+                fclose(fp);
+                assert(false && "等待 MediaParsed 超时");
+                return;
+            }
+        }
+
+        // ===== 步骤3: 等待下载一些数据 =====
+        DEBUG("test_hlsclientimpl",
+              "步骤3: 等待下载初始数据（至少 200KB）...\n");
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            bool got_data = notify_cv.wait_for(
+                lock, std::chrono::seconds(30), [&]() {
+                    return total_bytes.load() >= 200 * 1024;
+                });
+            if (got_data) {
+                DEBUG("test_hlsclientimpl",
+                      "初始数据下载完成: %zu bytes\n",
+                      total_bytes.load());
+            } else {
+                DEBUG("test_hlsclientimpl",
+                      "警告: 初始数据下载超时，尝试强制继续\n");
+            }
+        }
+
+        bytes_before_seek = total_bytes.load();
+        DEBUG("test_hlsclientimpl",
+              "步骤4: 执行 seek (5000ms)...\n");
+
+        // ===== 步骤4: 执行 seek =====
+        client.seek(5000);
+
+        // 等一小段时间让 seek 处理完成（避免状态条件竞争）
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        // ===== 步骤5: 验证 seek 后数据继续下载 =====
+        DEBUG("test_hlsclientimpl",
+              "步骤5: 验证 seek 后数据继续下载（等待 10 秒数据增长）...\n");
+
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            bool data_after_seek = notify_cv.wait_for(
+                lock, std::chrono::seconds(10), [&]() {
+                    return total_bytes.load() > bytes_before_seek.load();
+                });
+            if (data_after_seek) {
+                bytes_after_seek = total_bytes.load();
+                DEBUG("test_hlsclientimpl",
+                      "✓ seek 后数据继续增长: %zu bytes -> %zu bytes"
+                      "（增加 %zu bytes）\n",
+                      bytes_before_seek.load(),
+                      bytes_after_seek.load(),
+                      bytes_after_seek.load() - bytes_before_seek.load());
+            } else {
+                // 检查是否可能已完成（下载总量可能很小）
+                if (total_bytes.load() > 0) {
+                    bytes_after_seek = total_bytes.load();
+                    DEBUG("test_hlsclientimpl",
+                          "警告: seek 后数据未增长，当前 %zu bytes\n",
+                          bytes_after_seek.load());
+                }
+            }
+        }
+
+        // ===== 步骤6: 继续等待下载完成或超时 =====
+        DEBUG("test_hlsclientimpl",
+              "步骤6: 等待后续切片下载完成（最多 120 秒）...\n");
+        {
+            std::unique_lock<std::mutex> lock(notify_mutex);
+            notify_cv.wait_for(lock, std::chrono::seconds(120),
+                               [&]() { return download_ended.load(); });
+            if (download_ended) {
+                DEBUG("test_hlsclientimpl",
+                      "所有切片下载完成\n");
+            } else {
+                DEBUG("test_hlsclientimpl",
+                      "120秒超时，停止下载\n");
+            }
+        }
+
+        // ===== 步骤7: stopped =====
+        DEBUG("test_hlsclientimpl",
+              "步骤7: 停止客户端...\n");
+        client.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    fclose(fp);
+
+    // 验证结果
+    FILE *check_fp = fopen(output_file.c_str(), "rb");
+    assert(check_fp != nullptr);
+    fseek(check_fp, 0, SEEK_END);
+    long file_size = ftell(check_fp);
+    fclose(check_fp);
+
+    DEBUG("test_hlsclientimpl", "\n========== 测试结果 ==========\n");
+    DEBUG("test_hlsclientimpl", "  seek 前已下载:  %zu bytes\n",
+          bytes_before_seek.load());
+    DEBUG("test_hlsclientimpl", "  seek 后继续下载: %zu bytes\n",
+          bytes_after_seek.load() - bytes_before_seek.load());
+    DEBUG("test_hlsclientimpl", "  累计下载总量:   %zu bytes\n",
+          total_bytes.load());
+    DEBUG("test_hlsclientimpl", "  文件实际大小:   %ld bytes (%.2f KB)\n",
+          file_size, file_size / 1024.0);
+    DEBUG("test_hlsclientimpl", "===============================\n");
+
+    // 断言: 必须有数据被写入
+    assert(total_bytes.load() > 0 && "未收到任何 TS 数据");
+
+    // 断言: seek 后数据必须继续增长
+    assert(bytes_after_seek.load() > bytes_before_seek.load() &&
+           "seek 后下载未继续");
+
+    DEBUG("test_hlsclientimpl", "测试 test_seek 通过 ✓\n");
 }
 
 // 测试6: 测试stop方法
@@ -628,7 +788,7 @@ int main() {
         // test_init();
         // test_play();
         // test_pause();
-        // test_seek();
+        test_seek();
         // test_stop();
         // test_resume();
 
@@ -641,7 +801,7 @@ int main() {
         // test_ts_download_to_file();
 
         // 新增：测试直播流播放（如果URL可用）
-        test_live_playback();
+        // test_live_playback();
 
         DEBUG("test_hlsclientimpl", "\n========================================\n");
         DEBUG("test_hlsclientimpl", "所有测试通过 ✓\n");

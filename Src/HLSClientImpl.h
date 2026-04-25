@@ -283,6 +283,7 @@ private:
   std::atomic_bool m_running; ///< 主线程运行标志，true 表示主线程正在运行
   std::atomic_bool
       m_workerRunning; ///< 工作线程运行标志，true 表示工作线程正在运行
+  std::atomic_bool m_isSeeking; ///< seek 进行中标志，防止下载失败误报 NetworkError
   std::mutex m_mutex; ///< 保护事件队列的互斥锁
 
   State m_state; ///< 当前客户端状态
